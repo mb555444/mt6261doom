@@ -1,0 +1,46 @@
+# ---------------------------------------------------------------------------
+# Private / experiment material.  Everything that is not of public interest
+# lives here: firmware dumps and datasheets, WAD files, lab notes, one-off
+# probe scripts, build outputs, binaries.
+/local/
+
+# Stage-byte scratch file the loader hands to mtk_dump (four zero bytes)
+/st.bin
+
+# Build outputs
+/doom/build/
+/local/doom-build/
+/payload/src/obj/
+/payload/src/payload.bin
+*.o
+*.elf
+*.map
+
+# ---------------------------------------------------------------------------
+# Upstream doomgeneric: this repository carries only the files we patched.
+# The pristine tree stays on disk (the build needs it) but is not tracked.
+/third_party/doomgeneric/*
+!/third_party/doomgeneric/LICENSE
+!/third_party/doomgeneric/README.md
+!/third_party/doomgeneric/doomgeneric/
+/third_party/doomgeneric/doomgeneric/*
+!/third_party/doomgeneric/doomgeneric/d_main.c
+!/third_party/doomgeneric/doomgeneric/d_iwad.c
+!/third_party/doomgeneric/doomgeneric/doomgeneric.c
+!/third_party/doomgeneric/doomgeneric/g_game.c
+!/third_party/doomgeneric/doomgeneric/i_system.c
+!/third_party/doomgeneric/doomgeneric/i_video.c
+!/third_party/doomgeneric/doomgeneric/m_fixed.c
+!/third_party/doomgeneric/doomgeneric/m_fixed.h
+!/third_party/doomgeneric/doomgeneric/r_main.c
+!/third_party/doomgeneric/doomgeneric/s_sound.c
+!/third_party/doomgeneric/doomgeneric/z_zone.c
+!/third_party/doomgeneric/doomgeneric/z_zone.h
+
+# Caches
+__pycache__/
+*.pyc
+
+# Preserved histories of the vendored trees: the files are tracked individually
+# in this repository, so the nested repositories are parked under this name.
+.git-upstream/
