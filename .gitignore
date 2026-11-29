@@ -44,3 +44,11 @@ __pycache__/
 # Preserved histories of the vendored trees: the files are tracked individually
 # in this repository, so the nested repositories are parked under this name.
 .git-upstream/
+
+# Hot-reload image (same kind of artefact as payload.bin)
+/payload/src/payload_hot.bin
+
+# Runtime scratch from the catch/attach loops
+/.autoat.log
+/.catch.lock
+/monitor.log

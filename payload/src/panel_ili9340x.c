@@ -1,171 +1,114 @@
-/* 240x240 SPI panel driver for the MT6261 watch (JH_Y36_JS6_ZX_61D module),
- * fitted with an **ILI9340X** controller.
+/* ILI9340X panel driver -- controller side only.
  *
- * How that was settled: the module is dual-sourced and its firmware string lists
- * both parts ("..._ST7789VBOEILI9340X_..."), so the module name proves nothing.
- * The panel will not answer RDDID (0x04): our reads return 0xF1 and the earlier
- * bit-banged attempts in four framings returned 0x00 every time, while control
- * reads on the same port (RDDCOLMOD, RDDPM) work.  The discriminator is the init
- * sequence: this table matches the Spreadtrum ili9340 driver one-for-one, from
- * the stock routine that identifies the panel and prints "ILI9340XID:%x".
+ * This file speaks the panel's command set and nothing else.  Everything about
+ * *how* bytes reach the glass (pinmux, display PLL, LCDIF serial block, panel
+ * RESX wiring, backlight, timing base) lives behind lcdif.h, because those are
+ * MT6261/board properties and the panel data sheet says nothing about them.
  *
- * What this does, in order:
- *   1. backlight on, pinmux the serial display pins, start the display PLL
- *   2. configure the serial display interface (8-bit, 3-wire style)
- *   3. hardware-reset the panel over GPIO45
- *   4. stream the init table, then display-on
- *   5. paint a colour-bar test pattern
+ * Identification (measured 2026-11-29 through the live channel, see
+ * local/tools/panel_status.py; data sheet = ILI_9340_X V101, 209 pp.):
  *
- * Every register value here comes from the hardware-verified bring-up sequence.
+ *   - RDID1 (DAh) returns 0xE3, exactly the reset default the data sheet gives
+ *     (8.2.38).  The 0xF1 that an earlier revision read as "the panel will not
+ *     answer RDDID" is 04h's *dummy* parameter -- 8.2.3 says "X = Don't care".
+ *   - RDDMADCTL (0Bh) = 0x00, RDDCOLMOD (0Ch) = 0x05 (DBI = 101 -> 16 bpp),
+ *     RDDST (09h) = 0xC0, RDDPM (0Ah) = 0x9C.
+ *   - The IC-model read (ID4) is unusable: ILI934x parts disagree on the opcode
+ *     (DDh = Adafruit ILI9340, D3h = mikroSDK ILI9341, D5h = this data sheet)
+ *     and all three answer 0xF8 here; the serial path also returns one byte per
+ *     command, so a 3-byte model name could not be assembled anyway.
+ *   - The family is settled by the vendor command set instead: E4h/E5h are
+ *     PGAMCTRL/NGAMCTRL with 15 parameters each (8.3.17/8.3.18) and BAh is a
+ *     three-parameter Power Control (8.3.8).  Plain ILI9340/ILI9341 use E0h/E1h
+ *     for gamma and a different BAh, so this is the 9340X model.
+ *
+ * The init table below uses the data sheet's own reset-default values
+ * throughout; an A/B test against the earlier Spreadtrum-derived table (vendor
+ * extended set plus tuned power/gamma) produced an identical picture, so the
+ * tuned values were cosmetic and have been dropped.
  */
 #include <stdint.h>
+#include "lcdif.h"
 #include "log.h"
-
-/* ---- register map ------------------------------------------------------ */
-
-#define R16(a)          (*(volatile uint16_t *)(a))
-#define R32(a)          (*(volatile uint32_t *)(a))
-
-#define LCDIF           0xA0450000u     /* display serial interface block */
-#define LCDIF_START     (LCDIF + 0x000Cu)
-#define LCDIF_RSTB      (LCDIF + 0x0010u)
-#define LCDIF_SIFT      (LCDIF + 0x001Cu)   /* serial interface timing */
-#define LCDIF_SIFCON    (LCDIF + 0x0028u)   /* serial interface config */
-#define LCDIF_WROICON   (LCDIF + 0x0080u)   /* write-out engine */
-#define LCDIF_WROIOFS   (LCDIF + 0x0084u)
-#define LCDIF_WROISIZE  (LCDIF + 0x0090u)
-#define LCDIF_SCMD      (LCDIF + 0x0F80u)   /* command FIFO */
-#define LCDIF_SDATA     (LCDIF + 0x0F90u)   /* data FIFO */
-
-#define OSTIM           (*(volatile uint32_t *)0xA0180104u)  /* 32.768 kHz */
-#define OSTIM_PER_MS    33u
-
-#define PINMUX_BASE     0xA0020C00u
-#define GPIO_MODE_REG   (1u << 13)
 
 #define PANEL_W         240
 #define PANEL_H         240
+#define BAR_COUNT       8
 
-/* ---- timing and pin helpers -------------------------------------------- */
+/* MIPI DCS opcodes (data sheet chapter 8.2). */
+#define CMD_INVOFF      0x20
+#define CMD_SLPOUT      0x11
+#define CMD_DISPON      0x29
+#define CMD_CASET       0x2A
+#define CMD_RASET       0x2B
+#define CMD_RAMWR       0x2C
 
-uint32_t ostim_read(void) { return OSTIM; }
+/* --- init table --------------------------------------------------------- */
 
-static void spin(uint32_t loops)
-{
-	volatile uint32_t i;
-
-	for (i = 0; i < loops; i++)
-		;
-}
-
-/* Busy-wait, bounded so a mis-set timer cannot hang start-up. */
-static void delay_ms(unsigned ms)
-{
-	uint32_t start = OSTIM, guard = 0, want = ms * OSTIM_PER_MS;
-
-	while ((OSTIM - start) < want)
-		if (++guard > 30000000u)
-			break;
-}
-
-/* One pinmux nibble per pin: mode 1 = peripheral, 0 = GPIO. */
-static void pin_mux(unsigned pin, unsigned mode)
-{
-	uint32_t reg = PINMUX_BASE + (pin >> 3) * 0x10u;
-	unsigned shift = (pin & 7) * 4;
-
-	R32(reg) = (R32(reg) & ~(0xFu << shift)) | (mode << shift);
-}
-
-/* ---- serial display interface ------------------------------------------ */
-
-static void sif_cmd(uint8_t cmd)  { *(volatile uint16_t *)LCDIF_SCMD = cmd; }
-static void sif_data(uint8_t dat) { *(volatile uint8_t *)LCDIF_SDATA = dat; }
-
-/* ---- display PLL -------------------------------------------------------- */
-
-static void pll_setup(void)
-{
-	R16(0xA0170048) = 0x0000; R16(0xA017004C) = 0x0000; R16(0xA0170700) = 0x0000;
-	spin(2000);
-	R16(0xA0170140) |= 0x0001; R16(0xA0170100) = 0x1400; R16(0xA0170104) = 0x0000;
-	R16(0xA0170640) = 0x0001;
-	R16(0xA0170100) |= 0x0001;
-	spin(60000);
-	R16(0xA0170050) &= ~0x0004;
-	R32(0xA001011C) = 0xD000;
-	R32(0xA0010108) = 0x8008;
-	spin(4000);
-	R32(0xA0010108) = 0xB620;
-	spin(60000);
-}
-
-/* ---- start-up stages ---------------------------------------------------- */
-
-static void backlight_on(void)
-{
-	R32(0xA0030000u) = 0x2200u;		/* watchdog off */
-	R32(0xA0010320u) = 0x0081u;		/* LCD + SLCD clock gates */
-	R32(0xA0700C00u) |= 0x0001u;		/* backlight enable */
-	R32(0xA0700C10u) = (R32(0xA0700C10u) & ~0x7Fu) | 0x79u;	/* sink level */
-}
-
-static void pins_to_peripheral(void)
-{
-	unsigned pin;
-
-	/* 45..48 = LSRSTB / LSCE_B0 / LSCK0 / LSDA0, 49 = LSA0DA0 (D/C).
-	 * Pin 49 unmuxed was a long-standing fault: the panel then receives every
-	 * byte as a command. */
-	for (pin = 45; pin <= 49; pin++)
-		pin_mux(pin, 1);
-}
-
-static void sif_setup(void)
-{
-	R16(LCDIF_START) = 1; spin(2000);
-	R16(LCDIF_START) = 0; spin(2000);
-	R32(LCDIF + 0x0004u) = 0;
-	R16(LCDIF_RSTB) = 0;
-	R32(LCDIF + 0x0014u) = 0;
-	R32(LCDIF + 0x0240u) = 0;
-	R32(LCDIF_WROICON) = 0;
-	R32(LCDIF + 0x0018u) &= ~0xC0u;
-	R32(LCDIF_SIFT) = 0x00007700u;
-	R32(LCDIF_SIFCON) = 0x11004040u;	/* 8-bit serial */
-	R16(LCDIF_START) = 1; spin(2000);
-	R16(LCDIF_START) = 0; spin(2000);
-	R32(LCDIF_WROICON) = 0x10u;
-	R32(LCDIF_WROIOFS) = 0;
-	R32(LCDIF_WROISIZE) = (PANEL_W | (PANEL_H << 16));
-}
-
-static void panel_reset(void)
-{
-	R32(0xA0010320u) = 0xFFFFFFFFu;		/* all clock gates on */
-	delay_ms(20);
-
-	pin_mux(45, 0);				/* RESX low over GPIO45 */
-	R32(0xA0020010u) |= GPIO_MODE_REG;
-	R32(0xA0020310u) &= ~GPIO_MODE_REG;
-	delay_ms(30);
-	R32(0xA0020310u) |= GPIO_MODE_REG;
-	pin_mux(45, 1);
-	R16(LCDIF_RSTB) = 1;
-	delay_ms(150);
-}
-
-/* Panel init: {cmd, count, data...} records, terminated by a zero command. */
+/* {cmd, count, data...} records, terminated by a zero command.  Every value is
+ * a documented reset default, so nothing here is a guess.
+ *
+ * If a different panel ever needs the vendor extended set, the values measured
+ * on this one were:
+ *   EF 03 80 02 | B7 FF 44 04 44 04 02 04 | CD 26 26 00 | E8 11 11 33 33 55
+ *   E9 40 84 65 70 C0 00 FF 33 88 | EA 02 22 18 82 04 00 00 | F2 00 00
+ *   BA 33 0B 20 | BB 56 66 | E4 00 03 06 00 0D 03 25 46 3C 04 0D 0B 21 26 00
+ *   E5 00 00 07 01 0D 00 25 46 3C 05 0E 0B 21 26 00
+ */
 static const uint8_t init_table[] = {
-	0xB4,1,0x80,  0xB7,7,0xFF,0x44,0x04,0x44,0x04,0x02,0x04,  0xBA,3,0x33,0x0B,0x20,
-	0xBB,3,0x56,0x66,0x33,  0xCD,3,0x26,0x26,0x00,  0xE8,5,0x11,0x11,0x33,0x33,0x55,
-	0xE9,9,0x40,0x84,0x65,0x70,0xC0,0x00,0xFF,0x33,0x88,
-	0xEA,7,0x02,0x22,0x18,0x82,0x04,0x00,0x00,  0xF2,2,0x00,0x00,
-	0xE4,15,0x00,0x03,0x06,0x00,0x0D,0x03,0x25,0x46,0x3C,0x04,0x0D,0x0B,0x21,0x26,0x00,
-	0xE5,15,0x00,0x00,0x07,0x01,0x0D,0x00,0x25,0x46,0x3C,0x05,0x0E,0x0B,0x21,0x26,0x00,
-	0x35,1,0x00,  0x44,2,0x00,0x8F,  0x3A,1,0x55,
+	/* power and inversion, at their documented defaults */
+	0xB4,1,0x80,			/* INVTR: DINVA = 00, column inversion (8.3.5) */
+	0xBA,3,0x30,0x0B,0x20,		/* Power Control: VCOM 0.9 V, VRH, VDV (8.3.8) */
+	0xBB,2,0x34,0x33,		/* Power Control 2: VGH/VGL, DDVDH/DDVDL (8.3.9).
+					 * Two parameters only -- a third has no
+					 * consumer in the data sheet. */
+
+	/* gamma: 15 parameters each, at the documented defaults (8.3.17/8.3.18) */
+	0xE4,15,0x00,0x05,0x12,0x09,0x17,0x08,0x40,0x55,0x50,0x04,0x0A,0x07,0x21,0x24,0x0D,
+	0xE5,15,0x00,0x05,0x11,0x09,0x17,0x09,0x40,0x46,0x4E,0x08,0x0F,0x0C,0x21,0x25,0x0D,
+
+	/* MIPI (chapter 8.2) */
+	0x36,1,0x00,			/* MADCTL: no mirror/swap, RGB order (8.2.28) */
+	0x3A,1,0x55,			/* 16 bits/pixel -- required, the reset default
+					 * is 0x66 = 18 bpp (8.2.32) */
+	0x35,1,0x00,			/* TE on, V-blank only (8.2.27); 44h unnecessary
+					 * because STS = 0 is equivalent (8.2.33) */
+
 	0x00
 };
+
+/* --- primitives --------------------------------------------------------- */
+
+/* Address window + memory write.  CASET/RASET take exactly four parameters each
+ * (SC/EC, SP/EP); a fifth byte desynchronises the command stream. */
+static void lcd_window(unsigned x0, unsigned x1, unsigned y0, unsigned y1)
+{
+	lcdif_cmd(CMD_CASET);
+	lcdif_data(x0 >> 8); lcdif_data(x0 & 0xFF);
+	lcdif_data(x1 >> 8); lcdif_data(x1 & 0xFF);
+	lcdif_cmd(CMD_RASET);
+	lcdif_data(y0 >> 8); lcdif_data(y0 & 0xFF);
+	lcdif_data(y1 >> 8); lcdif_data(y1 & 0xFF);
+	lcdif_cmd(CMD_RAMWR);
+}
+
+/* Fill a rectangle with one colour (8.2.20-8.2.22).  The order pixels land in
+ * the window follows MADCTL D7/D6/D5 (9.3); the init table sets 0x00, i.e.
+ * left-to-right then top-to-bottom, which is the order written here. */
+static void lcd_fill(unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+		     uint16_t colour)
+{
+	unsigned x, y;
+
+	lcd_window(x0, x1, y0, y1);
+	for (y = y0; y <= y1; y++)
+		for (x = x0; x <= x1; x++) {
+			lcdif_data(colour >> 8);
+			lcdif_data(colour & 0xFF);
+		}
+}
+
+/* --- controller bring-up ------------------------------------------------ */
 
 static void panel_upload_init_table(void)
 {
@@ -174,54 +117,48 @@ static void panel_upload_init_table(void)
 	while (rec[0]) {
 		unsigned count = rec[1];
 
-		sif_cmd(rec[0]);
+		lcdif_cmd(rec[0]);
 		rec += 2;
 		while (count--)
-			sif_data(*rec++);
+			lcdif_data(*rec++);
 	}
 }
 
-static void display_on(void)
+/* After reset the controller is in Sleep In / Display Off (16.1), so Sleep Out
+ * is what powers the display up and 12 requires 120 ms after it.  Inversion is
+ * left off (8.2.15); the glass renders ~value regardless, which is why callers
+ * invert pixel values (HANDOVER 4.1). */
+static void panel_display_on(void)
 {
-	sif_cmd(0x20);				/* inversion off */
-	sif_cmd(0x3A); sif_data(0x55);		/* 16-bit colour */
-	delay_ms(20);
-	sif_cmd(0x11); delay_ms(120);		/* sleep out */
-	sif_cmd(0x29); delay_ms(200);		/* display on */
+	lcdif_cmd(CMD_INVOFF);
+	lcdif_delay_ms(20);
+
+	lcdif_cmd(CMD_SLPOUT);
+	lcdif_delay_ms(120);			/* spec: 120 ms after Sleep Out (12) */
+
+	lcdif_cmd(CMD_DISPON);
+	lcdif_delay_ms(120);			/* >= 2 frames @60Hz */
 }
 
-/* ---- test pattern ------------------------------------------------------- */
+/* --- test pattern ------------------------------------------------------- */
 
-/* Eight vertical colour bars.  One window per band: streaming all 240 rows in a
- * single RAMWR pass has stalled the write-out engine before. */
+/* Eight vertical colour bars, one window per band: streaming all 240 rows in a
+ * single RAMWR pass has stalled this write-out engine before. */
 static void draw_colour_bars(void)
 {
-	static const uint16_t bars[8] = {
+	static const uint16_t bars[BAR_COUNT] = {
 		0xF800, 0x07E0, 0x001F, 0xFFE0, 0xF81F, 0x07FF, 0xFFFF, 0x0000
 	};
-	const unsigned band_width = PANEL_W / 8;
-	unsigned band, x, y;
+	const unsigned band = PANEL_W / BAR_COUNT;
+	unsigned i;
 
-	for (band = 0; band < PANEL_W; band += band_width) {
-		sif_cmd(0x2A);			/* column window */
-		sif_data(band >> 8); sif_data(band & 0xFF);
-		sif_data((band + band_width - 1) >> 8); sif_data((band + band_width - 1) & 0xFF);
-		sif_cmd(0x2B);			/* row window */
-		sif_data(0); sif_data(0);
-		sif_data((PANEL_H - 1) >> 8); sif_data((PANEL_H - 1) & 0xFF);
-		sif_cmd(0x2C);			/* memory write */
-		for (y = 0; y < PANEL_H; y++)
-			for (x = 0; x < band_width; x++) {
-				uint16_t colour = bars[band / band_width];
+	for (i = 0; i < BAR_COUNT; i++)
+		lcd_fill(i * band, 0, (i + 1) * band - 1, PANEL_H - 1, bars[i]);
 
-				sif_data((uint8_t)(colour >> 8));
-				sif_data((uint8_t)(colour & 0xFF));
-			}
-	}
 	log_str("bars drawn\n");
 }
 
-/* ---- entry point -------------------------------------------------------- */
+/* --- entry point -------------------------------------------------------- */
 
 /* PANEL_INIT=0 builds a channel-only payload: it brings up the BROM command
  * channel but never touches the panel.  Used to tell "the panel bring-up kills
@@ -234,18 +171,16 @@ void lcd_init(void)
 {
 	log_str("lcd init\n");
 #if PANEL_INIT
-	backlight_on();
-	pins_to_peripheral();
-
-	pll_setup();
-	R32(0xA001011Cu) = (R32(0xA001011Cu) & ~0x70u);	/* LCD clock = MPLL/4 */
-
-	sif_setup();
-	panel_reset();
+	lcdif_backlight_on();
+	lcdif_pins_init();
+	lcdif_clock_init();
+	lcdif_init();
+	lcdif_set_window_size(PANEL_W, PANEL_H);
+	lcdif_reset_panel();
 	log_str("reset done\n");
 
 	panel_upload_init_table();
-	display_on();
+	panel_display_on();
 	log_str("init done\n");
 
 	draw_colour_bars();

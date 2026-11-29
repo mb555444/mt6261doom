@@ -36,7 +36,8 @@ enum {
 	CMD_WRITE16_NO_ECHO    = 0xd3,
 	CMD_WRITE32            = 0xd4,
 	CMD_JUMP_DA            = 0xd5,
-	CMD_SEND_DA            = 0xd7
+	CMD_SEND_DA            = 0xd7,
+	CMD_LCD_READ           = 0x5a
 };
 
 enum {
@@ -61,6 +62,39 @@ static void cmd_read(usbio_t *io, int flags) {
 			io->send16(((uint16_t*)addr)[i], 1);
 
 	if (!(flags & FLAG_LEGACY)) io->send16(0, 1);
+}
+
+/* Read bytes back from the PANEL (not RAM).
+ *
+ * Why this has to live in the payload: the ILI9340X answers an identification
+ * command (04h RDIDIF, DAh RDID1, D5h RDID4 ...) with several bytes on the same
+ * serial data register the pixels go to (0xA0450F90), one byte per read.  A
+ * host-side `payload_cli read32` of that register returns a sliding window
+ * (`0004_00f1`, `0400_f100`, ...) and never yields byte 2 or 3, so a 3-byte IC
+ * name like D5h's `00 93 40` cannot be fetched from outside.  Clocking the reads
+ * here, with the payload running, keeps the sequence contiguous.
+ *
+ * Protocol: recv8 panel command -> echo; recv8 count -> echo; then `count` data
+ * bytes, one send8 each.  Delay between reads: the panel needs a little time to
+ * put the next byte in the register. */
+static void cmd_lcd_read(usbio_t *io) {
+	unsigned lcdcmd = io->recv8();
+	unsigned n, i;
+
+	io->send8(lcdcmd, 1);
+	n = io->recv8();
+	io->send8(n, 1);
+
+	*(volatile uint16_t *)0xA0450F80u = lcdcmd;	/* command FIFO */
+	for (i = 0; i < n; i++) {
+		volatile unsigned d;
+		uint8_t b;
+
+		for (d = 0; d < 4000u; d++)
+			;
+		b = *(volatile uint8_t *)0xA0450F90u;	/* data FIFO */
+		io->send8(b, 1);
+	}
 }
 
 static void cmd_write(usbio_t *io, int flags) {
@@ -360,6 +394,10 @@ uint32_t entry_main(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3,
 			break;
 		case CMD_SEND_DA:
 			cmd_send_da(io);
+			break;
+
+		case CMD_LCD_READ:
+			cmd_lcd_read(io);
 			break;
 
 		case 0x55: // custom command

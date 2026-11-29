@@ -1,5 +1,5 @@
 OBJDIR = obj
-SRCS = start entry panel_ili9340x log
+SRCS = start entry panel_ili9340x lcdif_mt6261 log
 OBJS = $(SRCS:%=$(OBJDIR)/%.o)
 LDSCRIPT = simple.ld
 NAME = payload
