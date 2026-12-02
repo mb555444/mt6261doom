@@ -774,6 +774,7 @@ void R_Init (void)
     // viewwidth / viewheight / detailLevel are set by the defaults
     printf (".");
 
+    detailLevel = 1;
     R_SetViewSize (screenblocks, detailLevel);
     R_InitPlanes ();
     printf (".");

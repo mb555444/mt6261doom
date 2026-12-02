@@ -11,6 +11,9 @@
 /doom/build/
 /local/doom-build/
 /payload/src/obj/
+# hot-build objects live in their own tree (build_hot.sh) so a hot build
+# can never relink the resident payload.bin from hot-flag objects
+/payload/src/obj_hot/
 /payload/src/payload.bin
 *.o
 *.elf
@@ -52,3 +55,11 @@ __pycache__/
 /.autoat.log
 /.catch.lock
 /monitor.log
+
+# Transient root-command helpers (see notes: they only exist to run host
+# commands outside the agent sandbox; not part of the project)
+/.agent_daemon.sh
+/.agent_probe.sh
+/.agent_cmd
+/.agent_cmd.run
+/.agent_ns

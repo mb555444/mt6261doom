@@ -26,12 +26,13 @@ HOT_ARM=${HOT_ARM:-}
 # Files compiled for SIZE instead of speed: their functions are moved into
 # internal SRAM, where instruction fetch is cheap, so -Os costs almost nothing
 # and the smaller image is what lets more of them fit in the 2 KiB window.
-SMALL=${SMALL:-"r_plane r_segs"}
+SMALL=${SMALL:-"r_plane r_segs r_draw"}
+FAST=${FAST:-"r_bsp r_things r_main"}
 # -mcpu=arm7tdmi (ARMv4T), which is what every verified build used.  -march=
 # armv5te was tried for SMULL and is NOT needed: FixedMul is plain C now.
 FLAGS=($OPT $CODEGEN -mcpu=arm7tdmi -DNORMALUNIX -DDOOM_MTK -DCMAP256
        -DDOOM_NO_DEMO -DDOOMGENERIC_RESX=160 -DDOOMGENERIC_RESY=120
-       -I"$PATCHED" -I"$SRC" -I"$ROOT/doom/port")
+       -I"$PATCHED" -I"$SRC" -I"$ROOT/doom/port" -I"$ROOT/payload/src")
 
 mkdir -p "$OUT"
 LIST=$(sed -n 's/^SRC_DOOM = //p' "$SRC/Makefile")
@@ -50,6 +51,9 @@ for o in $LIST; do
   for h in $HOT_ARM; do
     [ "$base" = "$h" ] && extra="-marm"
   done
+  for h in $FAST; do
+    [ "$base" = "$h" ] && extra="$extra -O2"
+  done
   for h in $SMALL; do
     # NOTE: -mlong-calls does NOT work for moved code -- on Thumb-1/ARMv5 GCC
     # emits `bl` to a linker veneer whose offset is relative to the LINK address,
@@ -60,9 +64,17 @@ for o in $LIST; do
     || { echo "FAIL $c"; fail=1; }
 done
 
-for c in doomgeneric_mtk w_file_memory syscalls; do
+for c in doomgeneric_mtk w_file_memory syscalls log_stub; do
   "$CC" "${FLAGS[@]}" -c "$ROOT/doom/port/$c.c" -o "$OUT/$c.o" 2>"$OUT/$c.err" \
     || { echo "FAIL $c.c"; fail=1; }
+done
+
+# Payload code reused by the game: the 8 kHz PCM ring and the wavetable synth.
+# --gc-sections drops everything the port does not call (tone, sine, record...).
+for c in dsp_audio mus_synth; do
+  "$CC" "${FLAGS[@]}" -I"$ROOT/payload/src" -DDSP_PCM_TONE -DDSP_MUS_SYNTH \
+    -c "$ROOT/payload/src/$c.c" -o "$OUT/$c.o" 2>"$OUT/$c.err" \
+    || { echo "FAIL payload/$c.c"; fail=1; }
 done
 
 "$CC" "${FLAGS[@]}" -c "$ROOT/doom/port/start.s" -o "$OUT/start.o" 2>"$OUT/start.err" \

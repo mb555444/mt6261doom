@@ -134,10 +134,14 @@ static byte *AutoAllocMemory(int *size, int default_ram, int min_ram)
 /* Watch port: the zone is a fixed PSRAM window (see doom/port/link.ld). */
 byte *I_ZoneBase (int *size)
 {
-	*size = 0xB8000;		/* 736 KiB: up to 0x103D0000, where the
-					 * resident monitor now lives (it used to be
-					 * in SRAM at 0x70008000) */
-	return (byte *)0x10318000u;
+	/* 460 KiB: 0x10370000..0x103E3000 (the heap follows at 0x103E3000).
+	 * Was 736 KiB at 0x10318000 until the WAD grew to carry E1M1's music and
+	 * all 55 sfx (2.82 MB), which forced the image up to 0x102E0000.
+	 * 384 KiB was too small: Z_Malloc failed on 23448 bytes with 54588 free
+	 * during the level start, so the 0x103D0000..0x103E3000 gap was reclaimed
+	 * and the trace buffer moved below the zone. */
+	*size = 0xC3000;		/* 780 KiB */
+	return (byte *)0x10320000u;
 }
 #else
 byte *I_ZoneBase (int *size)

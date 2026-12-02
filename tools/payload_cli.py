@@ -37,6 +37,17 @@ Commands
     write <addr> <hexbytes>   write raw bytes
     lcd                       dump the LCDIF register block 0xA0450000..0xA04500D0
     watch <addr> [n]          poll a register n times, printing changes
+    log [addr] [bytes]        read payload RAM log (default 0x70008c14, 256 B)
+    whoami                    report this image's link address (slot A/B)
+    poke16 <addr> <value>     write one 16-bit word (DPRAM-safe), read it back
+    peek16 <addr>             read one 16-bit word
+    dsp-init                  init FD216 DSP, AFE, and speaker amp
+    pcm <addr> <nsamples> [page] [mode]
+                              stream mono 8/16 kHz s16 samples through the DSP
+                              PCM ring; page = DSP DM page (5 for 8k voice path),
+                              mode: 0x10 = 8 kHz, 0x13 = 16 kHz
+    mus <addr> <len> [ms]     play a MUS lump from RAM/PSRAM
+    mus-bank <addr> <len>     attach a WTB1 wavetable bank in RAM/PSRAM
 """
 import os
 import select
@@ -48,6 +59,13 @@ CMD_READ32 = 0xD1
 CMD_WRITE32 = 0xD4
 CMD_JUMP_DA = 0xD5
 CMD_SEND_DA = 0xD7
+CMD_DSP_INIT = 0x57
+CMD_WHOAMI = 0x58
+CMD_READ16 = 0xD0
+CMD_WRITE16 = 0xD2
+CMD_DSP_PCM = 0x60
+CMD_DSP_MUS = 0x62
+CMD_DSP_MUS_BANK = 0x63
 PORT = "/dev/ttyUSB0"
 
 
@@ -78,6 +96,12 @@ class Tty:
         termios.tcsetattr(self.fd, termios.TCSANOW, a)
         termios.tcflush(self.fd, termios.TCIOFLUSH)
         time.sleep(0.1)
+        while select.select([self.fd], [], [], 0.02)[0]:
+            try:
+                if not os.read(self.fd, 4096):
+                    break
+            except OSError:
+                break
 
     def wr(self, b):
         os.write(self.fd, b)
@@ -173,6 +197,11 @@ def send_da(t, addr, image):
 
     The image is NOT started here; call jump_da() for that.
     """
+    if len(image) > 0x4000:
+        for off in range(0, len(image), 0x4000):
+            send_da(t, addr + off, image[off:off + 0x4000])
+        return mtk_checksum(image)
+
     t.expect(bytes([CMD_SEND_DA]), "cmd")
     t.expect(addr.to_bytes(4, "big"), "addr")
     t.expect(len(image).to_bytes(4, "big"), "size")
@@ -311,6 +340,80 @@ def main():
                     print(f"{time.strftime('%T')} {addr:#010x} = {v:#010x}")
                     last = v
                 time.sleep(0.1)
+        elif cmd == "log":
+            addr = int(sys.argv[2], 0) if len(sys.argv) > 2 else 0x70008C14
+            n = int(sys.argv[3], 0) if len(sys.argv) > 3 else 256
+            raw = read32(t, addr, (n + 3) // 4)
+            txt = raw.split(b"\x00")[0].decode("latin1", "replace")
+            print("=== payload log ===")
+            print(txt if txt.strip() else "<empty>")
+        elif cmd == "pcm":
+            saddr = int(sys.argv[2], 0)
+            n = int(sys.argv[3], 0)
+            page = int(sys.argv[4], 0) if len(sys.argv) > 4 else 0
+            mode = int(sys.argv[5], 0) if len(sys.argv) > 5 else 0
+            # entry.c echoes saddr, n and page, then sends the result -- no
+            # status bytes in between (same framing as dsp-load).
+            t.expect(bytes([CMD_DSP_PCM]), "cmd")
+            for v in (saddr, n):
+                t.expect(v.to_bytes(4, "big"), "pcm hdr")
+            # entry.c reads page AND mode before echoing either, so send both
+            # and then read both echoes (expecting them one by one deadlocks).
+            t.wr(page.to_bytes(2, "big") + mode.to_bytes(2, "big"))
+            back = t.rd(4)
+            want = page.to_bytes(2, "big") + mode.to_bytes(2, "big")
+            if back != want:
+                raise RuntimeError(
+                    f"echo mismatch in pcm page/mode: sent {want.hex()} "
+                    f"got {back.hex() or 'nothing'}")
+            ok = int.from_bytes(t.rd(2, timeout=60.0), "big")
+            print(f"pcm {n} samples from {saddr:#010x} page={page} mode={mode} -> {ok} "
+                  f"({'streamed' if ok else 'DSP refused'})")
+        elif cmd == "mus":
+            maddr = int(sys.argv[2], 0)
+            mlen = int(sys.argv[3], 0)
+            ms = int(sys.argv[4], 0) if len(sys.argv) > 4 else 12000
+            t.expect(bytes([CMD_DSP_MUS]), "cmd")
+            for v in (maddr, mlen, ms):
+                t.expect(v.to_bytes(4, "big"), "mus hdr")
+            ok = int.from_bytes(t.rd(2, timeout=ms / 1000.0 + 10.0), "big")
+            print(f"mus {mlen} bytes from {maddr:#010x} for {ms} ms -> {ok}")
+        elif cmd == "mus-bank":
+            baddr = int(sys.argv[2], 0)
+            blen = int(sys.argv[3], 0)
+            t.expect(bytes([CMD_DSP_MUS_BANK]), "cmd")
+            for v in (baddr, blen):
+                t.expect(v.to_bytes(4, "big"), "bank hdr")
+            ok = int.from_bytes(t.rd(2, timeout=2.0), "big")
+            print(f"mus-bank {blen} bytes at {baddr:#010x} -> {ok}")
+        elif cmd == "poke16":
+            addr = int(sys.argv[2], 0)
+            val = int(sys.argv[3], 0)
+            t.expect(bytes([CMD_WRITE16]), "cmd")
+            t.expect(addr.to_bytes(4, "big"), "addr")
+            t.expect((1).to_bytes(4, "big"), "size")
+            t.status("w16 prefix")
+            t.expect(val.to_bytes(2, "big"), "word")
+            t.status("w16 suffix")
+            print(f"{addr:#010x} <- {val:#06x}")
+        elif cmd == "peek16":
+            addr = int(sys.argv[2], 0)
+            t.expect(bytes([CMD_READ16]), "cmd")
+            t.expect(addr.to_bytes(4, "big"), "addr")
+            t.expect((1).to_bytes(4, "big"), "size")
+            t.status("r16 prefix")
+            v = int.from_bytes(t.rd(2), "big")
+            t.status("r16 suffix")
+            print(f"{addr:#010x} = {v:#06x}")
+        elif cmd == "whoami":
+            t.expect(bytes([CMD_WHOAMI]), "cmd")
+            v = int.from_bytes(t.rd(4, timeout=2.0), "big")
+            t.status("whoami")
+            print(f"whoami: image_start {v:#010x}")
+        elif cmd == "dsp-init":
+            t.expect(bytes([CMD_DSP_INIT]), "cmd")
+            ok = int.from_bytes(t.rd(2), "big")
+            print(f"dsp-init -> {ok} ({'DSP_STATUS 0x5555 OK' if ok else 'handshake timeout'})")
         else:
             sys.exit(f"unknown command {cmd}")
         return 0

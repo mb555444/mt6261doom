@@ -35,7 +35,8 @@ spec.loader.exec_module(pc)
 
 ROOT = os.path.dirname(HERE)
 WAD_ADDR = 0x10000000
-IMG_ADDR = 0x10280000
+MUS_BANK_ADDR = 0x10250000   # tail of the WAD window: the 8 kHz wavetable bank
+IMG_ADDR = 0x10290000
 CHUNK = 0x2000          # small blocks: less to lose if the channel drops
 
 # The transfer used to sleep a fixed 25 ms per 512-byte write, i.e. an
@@ -223,6 +224,11 @@ def main():
               f"lumps={wad_lumps} length={want_len}); uploading the image only")
     else:
         t = upload(t, WAD_ADDR, wad, "WAD")
+        bank_path = os.path.join(ROOT, "local/state/e1m1_8k.wtb")
+        if os.path.exists(bank_path):
+            with open(bank_path, "rb") as f:
+                bank = f.read()
+            t = upload(t, MUS_BANK_ADDR, bank, "music bank")
         hdr = pc.read32(t, WAD_ADDR, 12)
         print(f"WAD header: magic={hdr[:4]!r} lumps={int.from_bytes(hdr[4:8], 'little')} "
               f"diroff={int.from_bytes(hdr[8:12], 'little'):#x}")

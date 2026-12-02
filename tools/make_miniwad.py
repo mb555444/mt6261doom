@@ -7,21 +7,39 @@ image.  This keeps every lump the engine needs at start-up (PLAYPAL, COLORMAP,
 TEXTURE1, PNAMES, the status bar and its font, TITLEPIC) but drops the maps after
 E1M1, the sound effects (DS*) and the music (D*), which this port does not play.
 
+By default the audio lumps ARE kept now (the port is gaining a sound backend)
+and a set of prefixes that E1M1 cannot use is dropped: the boss sprites, the
+chainsaw/chaingun pickups, the intermission level-name/map graphics and the
+demo screens. Pass --no-audio for the old behaviour (engine-only WAD).
+
 Usage:
-    python3 tools/make_miniwad.py DOOM1.WAD mini.wad
+    python3 tools/make_miniwad.py DOOM1.WAD mini.wad [--no-audio] [--no-sfx]
 
 The result is a valid IWAD; hand it to doom_load.py with --wad.
 """
 import struct
 import sys
 
+# Sprite/graphic prefixes that E1M1 never needs. BOSS* = shareware bosses (only
+# reachable in E1M8), SAWG/CHGG = chainsaw and chaingun pickups (neither is in
+# E1M1), DEM* = demo playback screens, M_EP* = the menu's episode graphics.
+# WILV/WIMA are deliberately NOT dropped: they are the intermission screens and
+# a missing one is a hard error when the level ends.
+DROP_PREFIXES = ("BOSS", "SAWG", "CHGG", "DEM1", "DEM2", "DEM3", "DEM4", "M_EP")
+
+# music tracks worth keeping: one per map that survives (E1M1 only)
+KEEP_MUSIC = {"D_E1M1"}
+
 
 def main(argv):
-    if len(argv) != 3:
+    args = [a for a in argv[1:] if not a.startswith("--")]
+    keep_audio = "--no-audio" not in argv
+    keep_sfx = "--no-sfx" not in argv
+    if len(args) != 2:
         print(__doc__.strip().splitlines()[0])
-        print("usage: make_miniwad.py <in.wad> <out.wad>")
+        print("usage: make_miniwad.py <in.wad> <out.wad> [--no-audio]")
         return 2
-    src, dst = argv[1], argv[2]
+    src, dst = args
 
     data = open(src, "rb").read()
     magic, count, diroff = struct.unpack_from("<4sII", data, 0)
@@ -47,7 +65,24 @@ def main(argv):
                 dropped += len(block)
             i += len(block)
             continue
-        if name.startswith("DS") or (name.startswith("D_") and len(name) > 2):
+        # audio: kept unless --no-audio was given. Only the tracks belonging to
+        # the maps we keep are useful: E1M1 is the only map in this WAD, so the
+        # other twelve D_* lumps could never be played.
+        if name.startswith("DS"):
+            if keep_audio and keep_sfx:
+                keep.append(lumps[i])
+            else:
+                dropped += 1
+            i += 1
+            continue
+        if name.startswith("D_") and len(name) > 2:
+            if keep_audio and name in KEEP_MUSIC:
+                keep.append(lumps[i])
+            else:
+                dropped += 1
+            i += 1
+            continue
+        if any(name.startswith(p) for p in DROP_PREFIXES):
             dropped += 1
             i += 1
             continue

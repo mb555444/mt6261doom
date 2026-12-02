@@ -15,11 +15,14 @@
 #include "doomkeys.h"
 #include "i_video.h"		/* struct color, colors[256] with CMAP256 */
 #include "doomstat.h"		/* gamestate, players[] */
+#include "w_wad.h"
+#include "z_zone.h"
+#include "mus_synth.h"
 
 /* SIF strobe timing: stock uses 0x7700 (0x77 = 119 in each half), which makes a
  * byte take ~8.7 us -- 1.0 s for a 240x240 frame. Lower = faster; see notes. */
 #ifndef SIF_TIMING_VAL
-#define SIF_TIMING_VAL 0x00000800u
+#define SIF_TIMING_VAL 0x00000400u
 #endif
 
 #define R16(a) (*(volatile uint16_t *)(a))
@@ -70,6 +73,8 @@ static void blit_row(const uint8_t *src, const uint16_t *pal,
 }
 
 #define SRAM_CODE   0x70009800u	/* verified writable+executable (hot slot) */
+#define SRAM_MIX    0x700098A0u	/* mus_mix_block copy (652 B + pool; < 0x70009C00) */
+#define SRAM_MIX_LEN 768u
 #define SRAM_PAL    (SRAM_CODE + 0x400u)
 #define SRAM_CODE_LEN 160u	/* blit_row is 122 B; keep slack -- a short
 					 * copy silently truncates it and the first
@@ -102,8 +107,8 @@ static int pace_idx = 10;	/* 0: unpaced; tables are in SRAM */
 static int dbg_keys_shown;
 
 /* SRAM layout (hot slot 0x70009800..0x7000AD68, verified writable+executable) */
-#define SRAM_DC     0x70009E00u	/* R_DrawColumn copy  (148 B + slack) */
-#define SRAM_DS     0x70009EC0u	/* R_DrawSpan copy    (184 B + slack) */
+#define SRAM_DC     0x70009E00u	/* R_DrawColumnLow copy (0x88 B + slack) */
+#define SRAM_DS     0x70009EA0u	/* R_DrawSpanLow copy   (0xA4 B + slack) */
 
 /* Renderer bodies, each followed by its own stub pool (a Thumb `b.n` only
  * reaches +-2 KB, so stubs must sit next to the code that branches to them). */
@@ -316,12 +321,15 @@ extern void sym_R_MapPlane(void) __asm__("R_MapPlane");
  * engine is up (booting straight into the copy hangs before the main loop). */
 
 /* Post-mortem trace: the USB text channel dies with the crash, so progress is
- * recorded in free PSRAM instead (the zone ends at 0x103D0000) and read back
+ * recorded in free PSRAM instead (just below the zone) and read back
  * through the payload afterwards.
  *   [0] DG_Init stage   [1] frames drawn   [2] key polls
  *   [3] doomgeneric_Create returned (LOOP) [4] last stage byte
  */
-#define TRACE ((volatile uint32_t *)0x103D0000u)
+/* 0x1036E000: the 10 KiB gap between __image_end (0x1036D6F4) and the zone,
+ * which now starts at 0x10370000. It used to be 0x103D0000, which is inside the
+ * zone after the layout change. */
+#define TRACE ((volatile uint32_t *)0x103F2FE0u)
 #define TRACE_STAGE(v) (TRACE[0] = (v))
 
 static void dbg_ch(char c) { ((int (*)(int, int))0xFFF05857u)(c, 1); }
@@ -517,6 +525,21 @@ void DG_Init(void)
 			sram_blit_ok = (bad == 0);
 			dbg_str(sram_blit_ok ? "BLITsram\n" : "BLITpsram\n");
 		}
+		{
+			const uint8_t *msrc = (const uint8_t *)mus_get_mixer_code();
+			uint8_t *mdst = (uint8_t *)SRAM_MIX;
+			uint32_t k, bad = 0;
+
+			for (k = 0; k < SRAM_MIX_LEN; k++)
+				mdst[k] = msrc[k];
+			(void)*(volatile uint32_t *)mdst;
+			for (k = 0; k < SRAM_MIX_LEN; k++)
+				if (mdst[k] != msrc[k])
+					bad++;
+			if (bad == 0)
+				mus_set_sram_mixer((mus_mix_fn_t)(SRAM_MIX | 1u));
+			dbg_str(bad == 0 ? "MIXsram\n" : "MIXpsram\n");
+		}
 
 		/* Renderer inner loops into SRAM. Sizes are the symbol sizes
 		 * (literal pools are inside them, verified from the disassembly). */
@@ -541,11 +564,13 @@ void DG_Init(void)
 
 
 
+			extern void R_DrawColumnLow(void);
+			extern void R_DrawSpanLow(void);
 			/* one far call each, so the stub address never advances */
-			int okc = sram_move_fn((void *)R_DrawColumn, 0x94u,
+			int okc = sram_move_fn((void *)R_DrawColumnLow, 0x88u,
 					       SRAM_DC, dcstub,
 					       (void *)I_Error);
-			int oks = sram_move_fn((void *)R_DrawSpan, 0xB8u,
+			int oks = sram_move_fn((void *)R_DrawSpanLow, 0xA4u,
 					       SRAM_DS, dstub,
 					       (void *)I_Error);
 
@@ -645,8 +670,53 @@ static void usb_pump(void);	/* defined below DG_GetKey */
 
 
 
+static int music_on;
+
+/* Top up the 8 kHz DSP PCM ring at most once every ~25 ms (819 OSTIM ticks at
+ * 32768 Hz). Called from DG_DrawFrame (start, mid-blit, end) and DG_GetTicksMs
+ * (which NetUpdate calls 4x inside R_RenderPlayerView) so the 235 ms ring
+ * never drains across a ~344 ms frame. */
+static void mus_service(void)
+{
+	static uint32_t last_mus_pump;
+	int i;
+
+	if (!music_on)
+		return;
+	if ((uint32_t)(OSTIM - last_mus_pump) < 819u)
+		return;
+	last_mus_pump = OSTIM;
+	for (i = 0; i < 32; i++)
+		if (!mus_pump(0u))
+			break;
+}
+
 void DG_DrawFrame(void)
 {
+	/* Music: D_E1M1 from the resident WAD, played through the 8 kHz PCM ring by
+	 * the wavetable synth. The bank is uploaded to 0x10250000 by doom_load.py
+	 * (it lives in the unused tail of the WAD window). */
+	{
+		static int music_started;
+
+		if (!music_started) {
+			int lump = W_CheckNumForName("D_E1M1");
+			music_started = 1;
+			if (lump >= 0) {
+				const void *lump_p = W_CacheLumpNum(lump, PU_STATIC);
+				uint32_t lump_len = (uint32_t)W_LumpLength(lump);
+				mus_set_bank((const void *)0x10250000u, 87388u);
+				music_on = mus_start(lump_p, lump_len);
+				dbg_str("music:");
+				dbg_num((uint32_t)music_on);
+				dbg_str("\n");
+				mus_service();
+			}
+		} else {
+			mus_service();
+		}
+	}
+
 	int x, y;
 	uint32_t t_draw = OSTIM;
 
@@ -686,6 +756,7 @@ void DG_DrawFrame(void)
 		if ((uint32_t)(OSTIM - last_pump) >= 33u) {
 			last_pump = OSTIM;
 			usb_pump();
+			mus_service();
 		}
 
 		if (sram_blit_ok) {
@@ -698,6 +769,7 @@ void DG_DrawFrame(void)
 			blit_row(row, pal565, dat, 240, pace_tbl[pace_idx]);
 		}
 	}
+	mus_service();
 	perf_draw += OSTIM - t_draw;
 	perf_frames++;
 }
@@ -711,6 +783,7 @@ void DG_SleepMs(uint32_t ms)
 
 uint32_t DG_GetTicksMs(void)
 {
+	mus_service();
 	return (uint32_t)(((uint64_t)OSTIM * 1000u) >> 15);
 }
 

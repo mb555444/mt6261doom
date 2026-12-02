@@ -29,8 +29,9 @@ was verified, before any game code ran -- and it is what you get after a payload
 
 *Doom on the watch.*
 
-Gameplay video: **[media/doom-gameplay.mp4](media/doom-gameplay.mp4)** -- 16 s, 720p,
-no audio.
+Gameplay videos:
+* **[media/doom-gameplay-music.mp4](media/doom-gameplay-music.mp4)** -- Doom E1M1 on the watch with live 8 kHz wavetable music (~4.4 fps).
+* **[media/doom-gameplay.mp4](media/doom-gameplay.mp4)** -- earlier 16 s, 720p silent gameplay clip.
 
 Two properties worth stating plainly:
 
@@ -38,8 +39,10 @@ Two properties worth stating plainly:
   and the game into PSRAM over the BROM download mode; the watch's flash is never written, so
   nothing is flashed, no bootloader is unlocked, and the stock firmware boots normally again
   after a power cycle.
-* **No audio.** The port has no sound support -- the SoC's audio path is not used -- so the
-  gameplay video is silent by design, not by accident.
+* **Music (no SFX).** E1M1 music (`D_E1M1`) plays in real time via an 8 kHz wavetable synth
+  (`payload/src/mus_synth.c` + SF2 `.wtb` bank) over the FD216 DSP's 8 kHz voice PCM ring
+  (`payload/src/dsp_audio.c`), provided the watch was booted to the stock OS first so the DSP
+  is warm-initialized before entering BROM. Sound effects are not mixed.
 
 ## Major steps
 
@@ -55,7 +58,12 @@ three layers of the design:
 3. **Porting Doom** — doomgeneric needed a video backend, input over the BROM USB
    ring, a linker layout for PSRAM, WAD-from-memory instead of a filesystem, and
    the discovery that instruction fetch from PSRAM is ~40x slower than from
-   internal SRAM, so hot code is relocated before the game starts.
+   internal SRAM, so hot code (blit, column/span drawers, and the audio mixer)
+   is relocated into SRAM before the game starts.
+4. **Audio / music** — bringing up the AFE, PMU speaker amplifier, TOPSM, and
+   FD216 DSP (`payload/src/dsp_audio.c`), plus a 4-voice 8 kHz wavetable MUS
+   synthesizer (`payload/src/mus_synth.c`) fed from a trimmed SF2 bank
+   (`tools/sf2_to_bank.py`) into the DSP's DM page 5 PCM ring.
 
 ## Prerequisites
 
@@ -141,7 +149,7 @@ outside the repository).
 
 `payload/` is a small image that is loaded once into internal SRAM at
 `0x70008000` and stays there. Its linker script (`simple.ld`) allows 10 KiB
-(`IMAGE_SIZE = 0x2800`); it currently links at 3,024 bytes.
+(`IMAGE_SIZE = 0x2800`); it currently links at ~5.5 KiB.
 
 What it provides:
 
@@ -170,19 +178,20 @@ repeated as often as you like while the payload is up.
 **1. Build both images**
 
 ```sh
-OPT=-O2 bash doom/build.sh                  # doom image
+bash doom/build.sh                          # doom image (-Os + -O2 on hot renderer files)
 make -C payload/src TOOLCHAIN=arm-none-eabi # resident payload
 ```
 
 **2. Trim an IWAD** (once -- the watch's window is 2.6 MB, the shareware IWAD is 4.0 MB)
 
 ```sh
-python3 tools/make_miniwad.py DOOM1.WAD mini.wad
-# mini.wad: 1108 lumps (156 dropped), 2620555 bytes (2.50 MiB)
+python3 tools/make_miniwad.py DOOM1.WAD mini_e1m1_music.wad
+# keeps E1M1 + D_E1M1 music; use --no-audio for an engine-only WAD
 ```
 
-**3. Power the watch off while holding its button** -- hold, let it go off, release.
-That lands it in the BROM download window.
+**3. Warm-boot for audio (optional), then enter BROM** -- if you want music, let the
+watch boot to the stock OS first so it initializes the DSP, then hold the button
+until it powers off and release. Plugging in USB lands in the BROM download window.
 
 **4. Install the payload**, in one `mtk_dump` session (see *BROM access* for the
 `ttyUSB0` and `new_id` prerequisites):
@@ -193,29 +202,30 @@ sudo mtk_dump connect \
     simple_da payload/src/payload.bin 0x70008000
 ```
 
-**5. Confirm the payload is answering** (it takes over the USB channel):
+**5. Confirm the payload is answering and init DSP** (it takes over the USB channel):
 
 ```sh
-python3 tools/payload_cli.py peek 0x70008a90   # any answer means the payload's loop is up
+python3 tools/payload_cli.py whoami         # -> image_start 0x70008000
+python3 tools/payload_cli.py dsp-init       # -> 1 (DSP_STATUS 0x5555 OK)
 ```
 
-**6. Load Doom** -- WAD first, then the image, then jump:
+**6. Load Doom** -- WAD first, then the 8 kHz `.wtb` music bank (if present), then the image, then jump:
 
 ```sh
-python3 tools/doom_load.py --wad mini.wad
-# uploading WAD: 2620555 bytes -> 0x10000000
-# WAD header: magic=b'IWAD' lumps=1108 diroff=0x27b74b
-# uploading image: 432964 bytes -> 0x10280000
+python3 tools/doom_load.py --wad mini_e1m1_music.wad
+# uploading WAD: 2420558 bytes -> 0x10000000
+# uploading music bank: 87388 bytes -> 0x10250000
+# WAD header: magic=b'IWAD' lumps=1036 diroff=0x24ae8e
+# uploading image: 404700 bytes -> 0x10290000
 # image entry word: 41d5a0e3 (mov sp,#0x10400000)
 # LOOP
 ```
 
-**7. Play / iterate** -- the WAD stays in RAM, so a rebuild only needs the image:
+**7. Play / iterate** -- the WAD and bank stay in RAM, so a rebuild only needs the image:
 
 ```sh
-python3 tools/doom_load.py --skip-wad   # image only, ~4 s
-python3 tools/doom_keys.py w            # forward (a/s/d, f=fire, e=use, r=run)
-python3 tools/doom_keys.py x            # quit back to the payload, no power cycle
+python3 tools/doom_load.py --wad mini_e1m1_music.wad --skip-wad   # image only, ~4 s
+python3 tools/doom_key.py w                 # forward (a/s/d, f=fire, e=use, r=run)
 ```
 
 If a load dies mid-transfer you get `payload does NOT answer`; power cycle and start
@@ -227,10 +237,10 @@ garbage.
 
 | path | what |
 |---|---|
-| `payload/src/` | resident payload: `panel_ili9340x.c` (panel bring-up), `entry.c` (command loop), logging |
-| `doom/port/` | the port: hardware init, panel, input, startup, linker script, syscalls, WAD-from-memory |
-| `doom/build.sh` | cross-build with `arm-none-eabi-gcc` (`OPT`, `SRC_DIR`, `OUT_DIR`) |
-| `tools/` | `doom_load.py`, `payload_cli.py`, `doom_keys.py` |
+| `payload/src/` | resident payload: `panel_ili9340x.c` (panel bring-up), `dsp_audio.c` (DSP/PCM), `mus_synth.c` (wavetable MUS synth), `entry.c` (command loop), logging |
+| `doom/port/` | the port: hardware init, panel, input, startup, linker script, syscalls, WAD-from-memory, `log_stub.c` |
+| `doom/build.sh` | cross-build with `arm-none-eabi-gcc` (`OPT`, `FAST`, `SMALL`, `SRC_DIR`, `OUT_DIR`) |
+| `tools/` | `doom_load.py`, `payload_cli.py`, `doom_key.py`, `make_miniwad.py`, `sf2_to_bank.py` |
 | `third_party/doomgeneric/` | **only the files this port patches** — see `.gitignore` |
 
 ## Building
@@ -240,7 +250,7 @@ files the port modifies, so fetch upstream doomgeneric into
 `third_party/doomgeneric/doomgeneric/` and let these replace theirs.
 
 ```sh
-OPT=-O2 bash doom/build.sh                  # -> doom.bin (OUT_DIR overrides the location)
+bash doom/build.sh                          # -> doom.bin (OUT_DIR overrides the location)
 make -C payload/src TOOLCHAIN=arm-none-eabi # -> payload.bin (resident payload)
 ```
 
@@ -290,6 +300,8 @@ family-common, so the distinction does not affect any code here.
 * [ilyakurdyukov/fpdoom](https://github.com/ilyakurdyukov/fpdoom) -- Doom on
   Spreadtrum feature phones; its panel-config layout and the
   convert-straight-into-the-destination blit informed ours.
+* [mtktest](https://code.google.com/archive/p/mtktest/source) -- MediaTek `l1audio`
+  reference for the FD216 DSP PCM ring (`DSP_PCM_CTRL`/`W`/`R`) and Audio Manager.
 
 **WAD files** (not distributed here)
 

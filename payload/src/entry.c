@@ -37,8 +37,18 @@ enum {
 	CMD_WRITE32            = 0xd4,
 	CMD_JUMP_DA            = 0xd5,
 	CMD_SEND_DA            = 0xd7,
-	CMD_LCD_READ           = 0x5a
+	CMD_LCD_READ           = 0x5a,
+	CMD_DSP_INIT           = 0x57,
+	CMD_WHOAMI             = 0x58,
+	CMD_DSP_PCM            = 0x60,
+	CMD_DSP_MUS            = 0x62,
+	CMD_DSP_MUS_BANK       = 0x63
 };
+
+/* Linker-provided: the address this image was built to run at.
+ * 0x70008000 = slot A (resident after a BROM load), 0x70009600 = slot B (hot).
+ * hot_reload.sh asks for it so it never uploads over the running image. */
+extern char __image_start[] __attribute__((visibility("hidden")));
 
 enum {
 	FLAG_32BIT = 1,
@@ -244,6 +254,10 @@ static void rtc_hold_power(void)
 
 #include "sfi.h"
 #include "log.h"
+#include "dsp_audio.h"
+#ifdef DSP_MUS_SYNTH
+#include "mus_synth.h"
+#endif
 
 static inline uint32_t comm_check(volatile uint32_t *addr) {
 	uint32_t a0 = addr[0], a1 = addr[1];
@@ -402,6 +416,54 @@ uint32_t entry_main(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3,
 
 		case 0x55: // custom command
 			cmd_custom_sfi(io);
+			break;
+
+		case CMD_DSP_INIT: {
+			int ok = dsp_audio_init();
+			io->send16((uint16_t)ok, 1);
+			break;
+		}
+
+#ifdef DSP_PCM_TONE
+		case CMD_DSP_PCM: {
+			uint32_t saddr = io->recv32(); io->send32(saddr, 1);
+			uint32_t n     = io->recv32(); io->send32(n, 1);
+			uint16_t page  = (uint16_t)io->recv16();
+			uint16_t mode  = (uint16_t)io->recv16();
+			io->send16(page, 1);
+			io->send16(mode, 1);
+			dsp_pcm_set_page(page);
+			dsp_pcm_set_mode(mode);
+			int ok = dsp_pcm_play((const void *)saddr, n);
+			io->send16((uint16_t)ok, 1);
+			break;
+		}
+#endif
+
+#ifdef DSP_MUS_SYNTH
+		case CMD_DSP_MUS: {
+			uint32_t maddr = io->recv32(); io->send32(maddr, 1);
+			uint32_t mlen  = io->recv32(); io->send32(mlen, 1);
+			uint32_t ms    = io->recv32(); io->send32(ms, 1);
+			int ok = mus_play_realtime((const void *)maddr, mlen, ms);
+			io->send16((uint16_t)ok, 1);
+			break;
+		}
+
+		case CMD_DSP_MUS_BANK: {
+			uint32_t baddr = io->recv32(); io->send32(baddr, 1);
+			uint32_t blen  = io->recv32(); io->send32(blen, 1);
+			mus_set_bank((const void *)baddr, blen);
+			io->send16(1u, 1);
+			break;
+		}
+#endif
+
+		case CMD_WHOAMI:
+			/* Report the link address of THIS image so the host can pick
+			 * the slot that is not executing before a hot reload. */
+			io->send32((int)(uintptr_t)__image_start, 1);
+			io->send16(0, 1);
 			break;
 				}
 			}
