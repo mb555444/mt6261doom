@@ -48,6 +48,7 @@ Commands
                               mode: 0x10 = 8 kHz, 0x13 = 16 kHz
     mus <addr> <len> [ms]     play a MUS lump from RAM/PSRAM
     mus-bank <addr> <len>     attach a WTB1 wavetable bank in RAM/PSRAM
+    audio-test                run built-in 8 kHz PCM audio test
 """
 import os
 import select
@@ -66,6 +67,7 @@ CMD_WRITE16 = 0xD2
 CMD_DSP_PCM = 0x60
 CMD_DSP_MUS = 0x62
 CMD_DSP_MUS_BANK = 0x63
+CMD_DSP_AUDIO_TEST = 0x64
 PORT = "/dev/ttyUSB0"
 
 
@@ -414,6 +416,13 @@ def main():
             t.expect(bytes([CMD_DSP_INIT]), "cmd")
             ok = int.from_bytes(t.rd(2), "big")
             print(f"dsp-init -> {ok} ({'DSP_STATUS 0x5555 OK' if ok else 'handshake timeout'})")
+        elif cmd == "audio-test":
+            t.expect(bytes([CMD_DSP_AUDIO_TEST]), "cmd")
+            raw = t.rd(2, timeout=15.0)
+            if len(raw) != 2:
+                raise RuntimeError("timeout waiting for audio-test reply (old payload resident?)")
+            ok = int.from_bytes(raw, "big")
+            print(f"audio-test -> {ok} ({'played' if ok else 'failed'})")
         else:
             sys.exit(f"unknown command {cmd}")
         return 0

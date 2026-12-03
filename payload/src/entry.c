@@ -42,7 +42,8 @@ enum {
 	CMD_WHOAMI             = 0x58,
 	CMD_DSP_PCM            = 0x60,
 	CMD_DSP_MUS            = 0x62,
-	CMD_DSP_MUS_BANK       = 0x63
+	CMD_DSP_MUS_BANK       = 0x63,
+	CMD_DSP_AUDIO_TEST     = 0x64
 };
 
 /* Linker-provided: the address this image was built to run at.
@@ -435,6 +436,11 @@ uint32_t entry_main(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3,
 			dsp_pcm_set_page(page);
 			dsp_pcm_set_mode(mode);
 			int ok = dsp_pcm_play((const void *)saddr, n);
+			io->send16((uint16_t)ok, 1);
+			break;
+		}
+		case CMD_DSP_AUDIO_TEST: {
+			int ok = dsp_play_audio_test();
 			io->send16((uint16_t)ok, 1);
 			break;
 		}

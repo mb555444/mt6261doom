@@ -17,6 +17,7 @@
 #include "doomstat.h"		/* gamestate, players[] */
 #include "w_wad.h"
 #include "z_zone.h"
+#include "dsp_audio.h"
 #include "mus_synth.h"
 
 /* SIF strobe timing: stock uses 0x7700 (0x77 = 119 in each half), which makes a
@@ -705,6 +706,7 @@ void DG_DrawFrame(void)
 			if (lump >= 0) {
 				const void *lump_p = W_CacheLumpNum(lump, PU_STATIC);
 				uint32_t lump_len = (uint32_t)W_LumpLength(lump);
+				dsp_audio_init();
 				mus_set_bank((const void *)0x10250000u, 87388u);
 				music_on = mus_start(lump_p, lump_len);
 				dbg_str("music:");
@@ -888,6 +890,9 @@ int DG_GetKey(int *pressed, unsigned char *key)
 	 * which restores the command channel so the next image can be uploaded
 	 * without a power cycle.  Doom's own loop never returns. */
 	if ((b & 0x7F) == 'x') {
+		if (music_on)
+			dsp_pcm_close();
+		dsp_audio_init();
 		dbg_str("\nDOOM exit -> payload\n");
 		_exit(0);
 	}

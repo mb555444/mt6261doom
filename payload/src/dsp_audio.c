@@ -259,7 +259,91 @@ static void topsm_init(void)
 	log_kv("topsm", R32(0x83010040u));
 }
 
-/* --- 3. DSP Audio Manager (AM) DPRAM gains, ASP delays, and IO enables --- */
+/* --- 3. DSP Audio Manager (AM) DPRAM gains, speech filters, and IO enables --- */
+static void write_pm3_words(uint16_t off, const int16_t *src, unsigned n, unsigned total)
+{
+	uint32_t base = 0x82130000u + ((uint32_t)off << 1);
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		R16(base + (i << 1)) = (uint16_t)src[i];
+	for (; i < total; i++)
+		R16(base + (i << 1)) = 0u;
+}
+
+static void write_pm3_unity_fir(uint16_t off, unsigned total)
+{
+	static const int16_t unity = 32767;
+
+	write_pm3_words(off, &unity, 1u, total);
+}
+
+static void write_dm_words(uint32_t addr, const uint16_t *src, unsigned n, unsigned total)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		R16(addr + (i << 1)) = src[i];
+	for (; i < total; i++)
+		R16(addr + (i << 1)) = 0u;
+}
+
+/* Populate DSP PM page 3 speech filters & DM page 5/6 EMP defaults (MT2523 speech_init).
+ * Uninitialized SRAM here causes flat-pitch output on cold boot. */
+static void dsp_speech_init(void)
+{
+	static const int16_t st_flt[10] = {
+		-4678, 11792, 407, 204, 407, -6978, 12257, 2929, -2945, 2929
+	};
+	static const int16_t src_flt[82] = {
+		0, 96, 162, -92, -488, -302, 408, 372, -660, -780,
+		782, 1272, -958, -2094, 1088, 3458, -1200, -6426, 1266, 20318,
+		30834, 20318, 1266, -6426, -1200, 3458, 1088, -2094, -958, 1272,
+		782, -780, -660, 372, 408, -302, -488, -92, 162, 96, 0,
+		0, 0, -36, -175, -262, -51, 277, 146, -376, -317,
+		489, 595, -597, -1034, 689, 1777, -744, -3351, 727, 10500,
+		15852, 10500, 727, -3351, -744, 1777, 689, -1034, -597, 595,
+		489, -317, -376, 146, 277, -51, -262, -175, -36, 0, 0
+	};
+	static const int16_t agc_flt[40] = {
+		-7358, 15521, 7644, -15288, 7644, -7960, 16132, 8192, -16383, 8192,
+		-7831, 15995, 7579, -15158, 7579, -7347, 15512, 8192, -16384, 8192,
+		-8009, 16194, 7884, -15768, 7884, -7758, 15943, 8192, -16384, 8192,
+		-6450, 14504, 7030, -14060, 7030, -7685, 15779, 8193, -16384, 8193
+	};
+	static const uint16_t emp_common[5] = {
+		6u, 55997u, 31000u, 10752u, 32769u
+	};
+	static const uint16_t emp_nb_mode[48] = {
+		0u, 253u, 10756u, 31u, 53255u, 31u, 400u, 0u, 80u, 4325u,
+		611u, 0u, 20488u, 0u, 0u, 86u, 0u, 0u, 0u, 0u,
+		0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+		0u, 0u, 54740u, 44461u, 44461u, 44461u, 11693u, 44461u, 2580u, 3858u,
+		39951u, 1295u, 521u, 51u, 2599u, 20600u, 22904u, 36216u
+	};
+	static const uint16_t emp_wb_mode[48] = {
+		0u, 253u, 10756u, 31u, 53511u, 31u, 400u, 0u, 80u, 4325u,
+		611u, 0u, 16392u, 0u, 0u, 86u, 0u, 0u, 0u, 0u,
+		0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+		0u, 0u, 54740u, 44461u, 44461u, 44461u, 11693u, 44461u, 2580u, 3858u,
+		39951u, 1295u, 521u, 51u, 2599u, 20600u, 22904u, 36216u
+	};
+	uint16_t emp_off = R16(0x82207B06u);
+
+	write_pm3_unity_fir(R16(0x82207AFAu), 45u);	/* BKF_NB_UL */
+	write_pm3_unity_fir(R16(0x82207AFCu), 45u);	/* BKF_NB_DL */
+	write_pm3_unity_fir(R16(0x82207AFEu), 90u);	/* BKF_WB_UL */
+	write_pm3_unity_fir(R16(0x82207B00u), 90u);	/* BKF_WB_DL */
+	write_pm3_words(R16(0x82207B02u), st_flt, 10u, 31u);	/* ST */
+	write_pm3_words(R16(0x82207B04u), src_flt, 82u, 82u);	/* SRC */
+	write_pm3_words(0x011Au, agc_flt, 40u, 40u);		/* AGC */
+
+	write_dm_words(DSP_DM_BASE + (5u << 16) + ((uint32_t)emp_off << 1),
+		       emp_common, 5u, 12u);
+	write_dm_words(DSP_DM_BASE + (6u << 16), emp_nb_mode, 48u, 48u);
+	write_dm_words(DSP_DM_BASE + (6u << 16) + (0x30u << 1), emp_wb_mode, 48u, 48u);
+}
+
 static void dsp_am_init(void)
 {
 	DPRAM_WORD(0x0010u) = 0u;	/* DP_Melody_Control */
@@ -281,17 +365,18 @@ static void dsp_am_init(void)
 	R16(0x82207C6Au) = 0u;		/* DP2_EC_SUPP */
 	R16(0x82207C6Cu) = 0u;		/* DP_AEC_CTRL */
 	R16(0x82207C72u) = 0u;		/* DP_AEC_CONTROL_WORD */
-	R16(SHARE_BASE + 0x000Cu) |= 0x0070u;	/* DSP_IO4/5/6 */
+	R16(SHARE_BASE + 0x000Cu) |= 0x00F0u;	/* DSP_IO4/5/6 + D2MCON */
+	R16(SHARE_BASE + 0x0078u) |= 0x0001u;	/* SHARE_D2M_WAKEUP_CTL */
 	DPRAM_WORD(DP_TONE_AMP2) = 0x3FFFu;
 	DPRAM_WORD(DP_KT_ATT) = 0u;
 	DPRAM_WORD(DP_TONE_CTRL1) = 0u;
 	DPRAM_WORD(DP_TONE_CTRL2) = 0u;
 	R16(0x82207E72u) = 0u;
 	R16(0x82207E74u) = 0u;
+	dsp_speech_init();
 }
 
-/* --- 4. FD216 DSP reset, boot handshake (0x5555 / 0x6666), and AFE init ---
- * Note: requires prior stock-OS DSP initialization for pitched/PCM audio. */
+/* --- 4. FD216 DSP reset, boot handshake (0x5555 / 0x6666), and AFE init --- */
 __attribute__((noinline)) int dsp_audio_init(void)
 {
 	unsigned try, ms = 0, ms2 = 0;
@@ -522,8 +607,7 @@ void dsp_pcm_close(void)
 int dsp_pcm_play(const void *samples, uint32_t n)
 {
 	const int16_t *s = (const int16_t *)samples;
-	uint32_t done = 0, guard, i;
-	uint16_t w = 0, ctl;
+	uint32_t done = 0, guard;
 
 	if (!s || !n)
 		return 0;
@@ -531,50 +615,79 @@ int dsp_pcm_play(const void *samples, uint32_t n)
 		return 0;
 
 	for (guard = 0; guard < 60000u && done < n; guard++) {
-		uint16_t r, avail;
-
-		ctl = DPRAM_WORD(DP_PCM_CTRL);
-		if (ctl == 0u)
+		uint16_t avail = dsp_pcm_avail();
+		if (DPRAM_WORD(DP_PCM_CTRL) == 0u)
 			break;
-		if (ctl == 2u) {
-			uint32_t k;
-			for (k = 0; k < pcm_ring; k++)
-				R16((DSP_DM_BASE + (pcm_page << 16)) +
-				    ((uint32_t)(pcm_base + k) << 1)) = 0u;
-			DPRAM_WORD(DP_PCM_CTRL) = 4u;
-			continue;
+		if (avail) {
+			uint32_t chunk = n - done;
+			if (chunk > avail)
+				chunk = avail;
+			done += dsp_pcm_write(s + done, chunk);
 		}
-
-		r = (uint16_t)(DPRAM_WORD(DP_PCM_R) >> pcm_w_shift);
-		if (r >= pcm_ring)
-			r = 0u;
-		avail = (r > w) ? (uint16_t)(r - w - 1u)
-				: (uint16_t)(pcm_ring - w + r - 1u);
-		if (!avail) {
-			lcdif_delay_ms(1);
-			continue;
-		}
-
-		for (i = 0; avail && done < n; i++, avail--) {
-			uint16_t v = (uint16_t)s[done++];
-			if (i == 0u || w == 0u)
-				R16((DSP_DM_BASE + (pcm_page << 16)) +
-				    ((uint32_t)(pcm_base + w) << 1)) = v;
-			else
-				R16(IDMA_SHORT_PORT) = v;
-			if (++w >= pcm_ring)
-				w = 0;
-		}
-		DPRAM_WORD(DP_PCM_W) = (uint16_t)(w << pcm_w_shift);
 		lcdif_delay_ms(1);
 	}
 
-	for (guard = 400u; guard; guard--) {
-		uint16_t r = (uint16_t)(DPRAM_WORD(DP_PCM_R) >> pcm_w_shift);
-		if (r == w || DPRAM_WORD(DP_PCM_CTRL) == 0u)
-			break;
-		lcdif_delay_ms(1);
+	dsp_pcm_close();
+	return 1;
+}
+
+int dsp_play_audio_test(void)
+{
+	/* Public-domain melody: Beethoven's "Ode to Joy" (1824). */
+	static const struct {
+		uint16_t freq;
+		uint16_t ms;
+	} notes[] = {
+		{ 330u, 190u }, {   0u,  30u }, { 330u, 190u }, {   0u,  30u },
+		{ 349u, 190u }, {   0u,  30u }, { 392u, 190u }, {   0u,  30u },
+		{ 392u, 190u }, {   0u,  30u }, { 349u, 190u }, {   0u,  30u },
+		{ 330u, 190u }, {   0u,  30u }, { 294u, 190u }, {   0u,  30u },
+		{ 262u, 190u }, {   0u,  30u }, { 262u, 190u }, {   0u,  30u },
+		{ 294u, 190u }, {   0u,  30u }, { 330u, 190u }, {   0u,  30u },
+		{ 330u, 300u }, {   0u,  30u }, { 294u, 110u }, {   0u,  20u },
+		{ 294u, 420u }
+	};
+	int16_t buf[64];
+	unsigned n, guard;
+
+	if (!dsp_audio_init())
+		return 0;
+	dsp_pcm_set_page(5u);
+	dsp_pcm_set_mode(0x10u);
+	if (!dsp_pcm_open())
+		return 0;
+
+	for (n = 0; n < sizeof(notes) / sizeof(notes[0]); n++) {
+		uint32_t total = (uint32_t)notes[n].ms * 8u;
+		uint32_t done = 0, phase = 0;
+		uint32_t step = ((uint32_t)notes[n].freq << 16) / 8000u;
+
+		for (guard = 0; guard < 10000u && done < total; guard++) {
+			uint16_t avail = dsp_pcm_avail();
+			unsigned k, chunk;
+
+			if (!avail) {
+				lcdif_delay_ms(1);
+				continue;
+			}
+			chunk = total - done;
+			if (chunk > 64u)
+				chunk = 64u;
+			if (chunk > avail)
+				chunk = avail;
+			for (k = 0; k < chunk; k++) {
+				int16_t s = 0;
+				if (step) {
+					uint32_t env = 12000u - (done * 8000u) / total;
+					s = (phase & 0x8000u) ? (int16_t)env : (int16_t)-(int32_t)env;
+					phase = (phase + step) & 0xFFFFu;
+				}
+				buf[k] = s;
+				done++;
+			}
+			dsp_pcm_write(buf, chunk);
+		}
 	}
-	pcm_close(0x10u);
+	dsp_pcm_close();
 	return 1;
 }

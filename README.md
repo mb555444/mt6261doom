@@ -41,8 +41,7 @@ Two properties worth stating plainly:
   after a power cycle.
 * **Music (no SFX).** E1M1 music (`D_E1M1`) plays in real time via an 8 kHz wavetable synth
   (`payload/src/mus_synth.c` + SF2 `.wtb` bank) over the FD216 DSP's 8 kHz voice PCM ring
-  (`payload/src/dsp_audio.c`), provided the watch was booted to the stock OS first so the DSP
-  is warm-initialized before entering BROM. Sound effects are not mixed.
+  (`payload/src/dsp_audio.c`). Sound effects are not mixed.
 
 ## Major steps
 
@@ -189,9 +188,8 @@ python3 tools/make_miniwad.py DOOM1.WAD mini_e1m1_music.wad
 # keeps E1M1 + D_E1M1 music; use --no-audio for an engine-only WAD
 ```
 
-**3. Warm-boot for audio (optional), then enter BROM** -- if you want music, let the
-watch boot to the stock OS first so it initializes the DSP, then hold the button
-until it powers off and release. Plugging in USB lands in the BROM download window.
+**3. Enter BROM** -- hold the button until the watch powers off and release, then
+plug in USB to land in the BROM download window (see *BROM access* above).
 
 **4. Install the payload**, in one `mtk_dump` session (see *BROM access* for the
 `ttyUSB0` and `new_id` prerequisites):
@@ -224,6 +222,7 @@ python3 tools/doom_load.py --wad mini_e1m1_music.wad
 **7. Play / iterate** -- the WAD and bank stay in RAM, so a rebuild only needs the image:
 
 ```sh
+python3 tools/payload_cli.py audio-test     # built-in 8 kHz PCM audio test
 python3 tools/doom_load.py --wad mini_e1m1_music.wad --skip-wad   # image only, ~4 s
 python3 tools/doom_key.py w                 # forward (a/s/d, f=fire, e=use, r=run)
 ```
@@ -302,6 +301,9 @@ family-common, so the distinction does not affect any code here.
   convert-straight-into-the-destination blit informed ours.
 * [mtktest](https://code.google.com/archive/p/mtktest/source) -- MediaTek `l1audio`
   reference for the FD216 DSP PCM ring (`DSP_PCM_CTRL`/`W`/`R`) and Audio Manager.
+* [zhcg/linkit_sdk](https://github.com/zhcg/linkit_sdk) -- MediaTek MT2523 LinkIt SDK
+  (`hal_audio_enhancement.c`, `hal_audio_internal_service.c`), used as reference for the
+  `speech_init()` PM/DM tables and `SHARE_D2MCON`/`SHARE_D2M_WAKEUP_CTL` DSP init.
 
 **WAD files** (not distributed here)
 

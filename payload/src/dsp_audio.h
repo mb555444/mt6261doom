@@ -24,4 +24,7 @@ void dsp_pcm_set_page(unsigned page);
 /* Mode flags: 0x10 = raw word offsets (8 kHz voice path), 0x13 = 16 kHz voice path. */
 void dsp_pcm_set_mode(unsigned mode);
 
+/* Built-in 8 kHz PCM audio test: initializes DSP and plays Ode to Joy (public domain). */
+int dsp_play_audio_test(void);
+
 #endif /* DSP_AUDIO_H */
